@@ -125,7 +125,9 @@ struct WebViewContainer: UIViewRepresentable {
         var lastReloadToken: UUID?
 
         private weak var attachedWebView: WKWebView?
+        private weak var leftEdgePanGesture: UIScreenEdgePanGestureRecognizer?
         private weak var cardPanGesture: UIPanGestureRecognizer?
+        private weak var activePanGesture: UIGestureRecognizer?
         private var panStartPoint: CGPoint = .zero
         private var currentWebViewState: String = "list" // "stores" | "list" | "chat"
         private var isWebModalOpen: Bool = false
@@ -133,8 +135,8 @@ struct WebViewContainer: UIViewRepresentable {
         private var lastSentDx: CGFloat = -9999
         private var dragActive = false
         private var feedbackArmed = false
-        private let commitProgressThreshold: CGFloat = 0.25
-        private let commitVelocityThreshold: CGFloat = 320
+        private let commitProgressThreshold: CGFloat = 0.16
+        private let commitVelocityThreshold: CGFloat = 160
 
         init(config: AppConfig, updater: HotUpdateManager, controller: WebViewBridgeController) {
             self.config = config
@@ -144,11 +146,24 @@ struct WebViewContainer: UIViewRepresentable {
 
         func attachEdgeBackGesture(to webView: WKWebView) {
             self.attachedWebView = webView
+
+            // 1. 专用左边缘滑动手势（系统级高优先级，无视 iframe / 气泡 / 横向工具条，左边缘右滑返回 100% 稳定触发）
+            let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleCardPan(_:)))
+            edgePan.edges = .left
+            edgePan.maximumNumberOfTouches = 1
+            edgePan.cancelsTouchesInView = true
+            edgePan.delaysTouchesBegan = false
+            edgePan.delegate = self
+            webView.addGestureRecognizer(edgePan)
+            self.leftEdgePanGesture = edgePan
+
+            // 2. 全屏任意位置卡片滑动手势（聊天页全屏右滑返回 / 客户页全屏右滑进店铺 / 店铺页全屏左滑回客户列表）
             let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCardPan(_:)))
             pan.maximumNumberOfTouches = 1
             pan.cancelsTouchesInView = true
             pan.delaysTouchesBegan = false
             pan.delegate = self
+            pan.require(toFail: edgePan)
             webView.addGestureRecognizer(pan)
             self.cardPanGesture = pan
         }
@@ -161,22 +176,43 @@ struct WebViewContainer: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let view = pan.view else {
+            guard let view = gestureRecognizer.view else { return true }
+
+            // 左边缘专享手势：只要不在最左页（stores），几乎任何向右/斜向右拉动都立即响应
+            if gestureRecognizer === leftEdgePanGesture, let edgePan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer {
+                guard isWebModalOpen || currentWebViewState != "stores" else { return false }
+                let tr = edgePan.translation(in: view)
+                let vel = edgePan.velocity(in: view)
+                let dx = abs(tr.x) >= 1 ? tr.x : vel.x
+                let dy = abs(tr.y) >= 1 ? tr.y : vel.y
+                // 仅在明显向左或极陡纯竖滑时拒绝，单手拇指弧线（斜 60° 以内）全部放行
+                if dx < -4 { return false }
+                if abs(dy) > 8 && abs(dy) > abs(dx) * 2.2 { return false }
+                dragDirection = "right"
                 return true
             }
+
+            guard gestureRecognizer === cardPanGesture,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                return true
+            }
+
             let tr = pan.translation(in: view)
             let vel = pan.velocity(in: view)
-            let dx = abs(tr.x) >= 1.5 ? tr.x : vel.x
-            let dy = abs(tr.y) >= 1.5 ? tr.y : vel.y
-            // 必须是明显的水平滑动，竖滑立即放行给列表/聊天滚动
-            guard abs(dx) > 4, abs(dx) > abs(dy) * 1.15 else {
+            let dx = abs(tr.x) >= 1 ? tr.x : vel.x
+            let dy = abs(tr.y) >= 1 ? tr.y : vel.y
+
+            // 兼容单手拇指自然斜向滑动弧度：靠近左边缘更宽松，纯上下滑立刻让权给消息/列表滚动
+            let nearLeftEdge = panStartPoint.x <= 64
+            let ratio: CGFloat = nearLeftEdge ? 0.55 : 0.85
+            let minDx: CGFloat = nearLeftEdge ? 2.0 : 3.0
+            guard abs(dx) > minDx, abs(dx) >= abs(dy) * ratio else {
                 return false
             }
-            let width = max(1, view.bounds.width)
 
+            let width = max(1, view.bounds.width)
             if isWebModalOpen {
-                if dx > 0 && panStartPoint.x <= 120 {
+                if dx > 0 && panStartPoint.x <= 140 {
                     dragDirection = "right"
                     return true
                 }
@@ -209,16 +245,28 @@ struct WebViewContainer: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            // 让水平卡片手势优先于 WKWebView / WKChildScrollView / iframe 内部的 UIPanGestureRecognizer 判断；
-            // 竖滑时 gestureRecognizerShouldBegin 会立刻返回 false 让出滚动权，不影响正常上下滑动
-            if gestureRecognizer === cardPanGesture, otherGestureRecognizer is UIPanGestureRecognizer {
-                return true
+            // 卡片手势优先于 WKWebView / WKChildScrollView / iframe 内部的所有 UIScrollView 拖动手势；
+            // 竖滑时 gestureRecognizerShouldBegin 立刻返回 false 让出滚动权，不影响上下滚列表和聊天记录
+            if gestureRecognizer === leftEdgePanGesture {
+                return otherGestureRecognizer is UIPanGestureRecognizer
+            }
+            if gestureRecognizer === cardPanGesture {
+                if otherGestureRecognizer === leftEdgePanGesture { return false }
+                return otherGestureRecognizer is UIPanGestureRecognizer
             }
             return false
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            // 水平卡片滑动一旦生效，禁止与内部 UIScrollView 同时滚动，保证 60fps 丝滑锁轴
+            // 关键：WKWebView 内部（尤其是含 touchstart 监听的千牛/拼多多聊天 iframe）在手指刚按下时就会让
+            // UIWebTouchEventsGestureRecognizer 进入 .began。如果这里返回 false，它会直接掐死我们的滑动手势！
+            // 因此只禁止与其他 UIPanGestureRecognizer（滚动视图）同时生效，允许与非 Pan 的 Web 触摸识别器共存。
+            if gestureRecognizer === leftEdgePanGesture || gestureRecognizer === cardPanGesture {
+                if otherGestureRecognizer === leftEdgePanGesture || otherGestureRecognizer === cardPanGesture {
+                    return false
+                }
+                return !(otherGestureRecognizer is UIPanGestureRecognizer)
+            }
             return false
         }
 
@@ -244,17 +292,22 @@ struct WebViewContainer: UIViewRepresentable {
 
             switch pan.state {
             case .began:
+                if let active = activePanGesture, active !== pan { return }
+                activePanGesture = pan
                 dragActive = true
                 feedbackArmed = false
                 lastSentDx = -9999
+                if currentWebViewState == "chat" {
+                    webView.endEditing(true)
+                }
                 var js = "window.__IOS_SWIPE_START__ && window.__IOS_SWIPE_START__('\(dragDirection)');"
-                if absDist >= 1.5 {
+                if absDist >= 1.0 {
                     lastSentDx = rawDx
                     js += String(format: "window.__IOS_SWIPE_MOVE__ && window.__IOS_SWIPE_MOVE__(%.1f, %.4f);", rawDx, progress)
                 }
                 webView.evaluateJavaScript(js, completionHandler: nil)
             case .changed:
-                guard dragActive else { return }
+                guard dragActive, activePanGesture === pan else { return }
                 let ready = progress >= commitProgressThreshold
                 if ready && !feedbackArmed {
                     feedbackArmed = true
@@ -270,16 +323,20 @@ struct WebViewContainer: UIViewRepresentable {
                     webView.evaluateJavaScript(js, completionHandler: nil)
                 }
             case .ended, .cancelled, .failed:
-                guard dragActive else { return }
+                guard dragActive, activePanGesture === pan else { return }
                 dragActive = false
-                let commit = (pan.state == .ended) && (progress >= commitProgressThreshold || (absDist >= 22 && dirVel >= commitVelocityThreshold))
+                activePanGesture = nil
+                let isEdge = (pan === leftEdgePanGesture)
+                let minDist: CGFloat = isEdge ? 12 : 16
+                let minVel: CGFloat = isEdge ? 120 : commitVelocityThreshold
+                let commit = (pan.state == .ended) && (progress >= commitProgressThreshold || (absDist >= minDist && dirVel >= minVel))
                 if commit && !feedbackArmed {
                     let gen = UIImpactFeedbackGenerator(style: .light)
                     gen.prepare()
                     gen.impactOccurred()
                 }
                 feedbackArmed = false
-                let js = "window.__IOS_SWIPE_END__ && window.__IOS_SWIPE_END__(\(commit ? "true" : "false"));"
+                let js = "window.__IOS_SWIPE_END__ && window.__IOS_SWIPE_END__(\(commit ? "true" : "false"), '\(dragDirection)');"
                 webView.evaluateJavaScript(js, completionHandler: nil)
             default:
                 break
@@ -441,20 +498,21 @@ struct WebViewContainer: UIViewRepresentable {
                   }
                 }
               };
-              window.__IOS_SWIPE_END__ = function(commit) {
-                if (!drag.active) {
-                  if (commit) {
-                    var om = document.querySelector('.mask.show');
-                    if (om) om.classList.remove('show');
-                  }
-                  syncState();
-                  return;
+              window.__IOS_SWIPE_END__ = function(commit, dir) {
+                var mode = drag.active ? drag.mode : '';
+                if (!mode && commit) {
+                  var om = document.querySelector('.mask.show');
+                  if (om) { om.classList.remove('show'); syncState(); return; }
+                  var v = curView();
+                  var d = dir || 'right';
+                  if (d === 'right' && v === 'chat') mode = 'chat_to_list';
+                  else if (d === 'right' && v === 'list') mode = 'list_to_stores';
+                  else if (d === 'left' && v === 'stores') mode = 'stores_to_list';
                 }
-                var mode = drag.mode;
                 drag.active = false;
                 drag.mode = '';
                 clearInline();
-                if (commit) {
+                if (commit && mode) {
                   if (mode === 'chat_to_list') {
                     closeDrawers();
                     if (typeof mobileGoBack === 'function') mobileGoBack();
