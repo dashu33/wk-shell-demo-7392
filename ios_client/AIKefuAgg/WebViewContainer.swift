@@ -125,11 +125,12 @@ struct WebViewContainer: UIViewRepresentable {
         var lastReloadToken: UUID?
 
         private weak var attachedWebView: WKWebView?
-        private var edgeIndicatorView: UIView?
-        private var edgeIndicatorLabel: UILabel?
-        private var edgeFeedbackArmed = false
-        private let swipeTriggerDistance: CGFloat = 62
-        private let swipeTriggerVelocity: CGFloat = 420
+        private var lastSentDx: CGFloat = -1
+        private var dragActive = false
+        private var feedbackArmed = false
+        private let edgeZoneWidth: CGFloat = 56
+        private let commitProgressThreshold: CGFloat = 0.28
+        private let commitVelocityThreshold: CGFloat = 360
 
         init(config: AppConfig, updater: HotUpdateManager, controller: WebViewBridgeController) {
             self.config = config
@@ -139,115 +140,73 @@ struct WebViewContainer: UIViewRepresentable {
 
         func attachEdgeBackGesture(to webView: WKWebView) {
             self.attachedWebView = webView
-            let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgePan(_:)))
-            edgePan.edges = .left
+            let edgePan = UIPanGestureRecognizer(target: self, action: #selector(handleLeftEdgePan(_:)))
+            edgePan.maximumNumberOfTouches = 1
+            edgePan.cancelsTouchesInView = false
             edgePan.delegate = self
             webView.addGestureRecognizer(edgePan)
-
-            let pill = UIView(frame: CGRect(x: -76, y: 0, width: 68, height: 36))
-            pill.backgroundColor = UIColor(red: 0.094, green: 0.114, blue: 0.149, alpha: 0.86)
-            pill.layer.cornerRadius = 18
-            pill.layer.shadowColor = UIColor.black.cgColor
-            pill.layer.shadowOpacity = 0.25
-            pill.layer.shadowRadius = 8
-            pill.layer.shadowOffset = CGSize(width: 0, height: 2)
-            pill.isUserInteractionEnabled = false
-            pill.alpha = 0
-
-            let lbl = UILabel(frame: pill.bounds)
-            lbl.text = "‹ 返回"
-            lbl.textColor = .white
-            lbl.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
-            lbl.textAlignment = .center
-            pill.addSubview(lbl)
-
-            webView.addSubview(pill)
-            self.edgeIndicatorView = pill
-            self.edgeIndicatorLabel = lbl
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer,
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else {
                 return true
             }
+            let loc = pan.location(in: view)
+            guard loc.x <= edgeZoneWidth else { return false }
             let vel = pan.velocity(in: view)
             if vel.x <= 0 { return false }
-            return abs(vel.x) >= abs(vel.y) * 0.75
+            return abs(vel.x) > abs(vel.y) * 1.25
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             return true
         }
 
-        @objc private func handleLeftEdgePan(_ pan: UIScreenEdgePanGestureRecognizer) {
+        @objc private func handleLeftEdgePan(_ pan: UIPanGestureRecognizer) {
             guard let webView = attachedWebView else { return }
+            let width = max(1, webView.bounds.width)
             let translation = pan.translation(in: webView)
             let velocity = pan.velocity(in: webView)
-            let dx = max(0, translation.x)
-            let touchY = max(90, min(webView.bounds.height - 90, pan.location(in: webView).y))
+            let dx = max(0, min(width, translation.x))
+            let progress = max(0, min(1, dx / width))
 
             switch pan.state {
             case .began:
-                edgeFeedbackArmed = false
-                if let pill = edgeIndicatorView {
-                    pill.center = CGPoint(x: -24, y: touchY)
-                    pill.alpha = 0
-                }
+                dragActive = true
+                feedbackArmed = false
+                lastSentDx = -1
+                webView.evaluateJavaScript("window.__IOS_SWIPE_START__ && window.__IOS_SWIPE_START__();", completionHandler: nil)
             case .changed:
-                let progress = min(1.0, dx / swipeTriggerDistance)
-                let ready = dx >= swipeTriggerDistance
-                if ready && !edgeFeedbackArmed {
-                    edgeFeedbackArmed = true
+                guard dragActive else { return }
+                let ready = progress >= commitProgressThreshold
+                if ready && !feedbackArmed {
+                    feedbackArmed = true
                     let gen = UIImpactFeedbackGenerator(style: .light)
                     gen.prepare()
                     gen.impactOccurred()
-                } else if !ready && edgeFeedbackArmed {
-                    edgeFeedbackArmed = false
+                } else if !ready && feedbackArmed {
+                    feedbackArmed = false
                 }
-                if let pill = edgeIndicatorView {
-                    let targetX = -24 + progress * 66
-                    pill.center = CGPoint(x: targetX, y: touchY)
-                    pill.alpha = min(1.0, progress * 1.2)
-                    pill.backgroundColor = ready
-                        ? UIColor(red: 0.086, green: 0.467, blue: 1.0, alpha: 0.94)
-                        : UIColor(red: 0.094, green: 0.114, blue: 0.149, alpha: 0.86)
+                if abs(dx - lastSentDx) >= 1.5 {
+                    lastSentDx = dx
+                    let js = String(format: "window.__IOS_SWIPE_MOVE__ && window.__IOS_SWIPE_MOVE__(%.1f, %.4f);", dx, progress)
+                    webView.evaluateJavaScript(js, completionHandler: nil)
                 }
-            case .ended:
-                let shouldTrigger = (dx >= swipeTriggerDistance) || (dx >= 28 && velocity.x >= swipeTriggerVelocity)
-                hideEdgeIndicator()
-                if shouldTrigger {
-                    if !edgeFeedbackArmed {
-                        let gen = UIImpactFeedbackGenerator(style: .light)
-                        gen.prepare()
-                        gen.impactOccurred()
-                    }
-                    triggerWebSwipeBack(in: webView)
+            case .ended, .cancelled, .failed:
+                guard dragActive else { return }
+                dragActive = false
+                let commit = (pan.state == .ended) && (progress >= commitProgressThreshold || (dx >= 26 && velocity.x >= commitVelocityThreshold))
+                if commit && !feedbackArmed {
+                    let gen = UIImpactFeedbackGenerator(style: .light)
+                    gen.prepare()
+                    gen.impactOccurred()
                 }
-                edgeFeedbackArmed = false
-            case .cancelled, .failed:
-                hideEdgeIndicator()
-                edgeFeedbackArmed = false
+                feedbackArmed = false
+                let js = "window.__IOS_SWIPE_END__ && window.__IOS_SWIPE_END__(\(commit ? "true" : "false"));"
+                webView.evaluateJavaScript(js, completionHandler: nil)
             default:
                 break
-            }
-        }
-
-        private func hideEdgeIndicator() {
-            guard let pill = edgeIndicatorView else { return }
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
-                pill.alpha = 0
-                pill.center.x = -34
-            }
-        }
-
-        private func triggerWebSwipeBack(in webView: WKWebView) {
-            let js = "(function(){ if (typeof window.__IOS_ON_SWIPE_BACK__ === 'function') { return Boolean(window.__IOS_ON_SWIPE_BACK__()); } return false; })()"
-            webView.evaluateJavaScript(js) { result, _ in
-                let handled = (result as? Bool) ?? false
-                if !handled && webView.canGoBack {
-                    webView.goBack()
-                }
             }
         }
 
