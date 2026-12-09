@@ -521,8 +521,13 @@ struct WebViewContainer: UIViewRepresentable {
                     if (typeof mobileShowStores === 'function') mobileShowStores();
                     else { document.body.classList.remove('m-view-chat'); document.body.classList.add('m-view-stores'); }
                   } else if (mode === 'stores_to_list') {
-                    if (typeof mobileShowList === 'function') mobileShowList();
-                    else document.body.classList.remove('m-view-stores', 'm-view-chat');
+                    if (typeof mobileEnterAllActive === 'function') mobileEnterAllActive();
+                    else {
+                      if (typeof setFilter === 'function') setFilter('active');
+                      if (typeof selectScope === 'function') selectScope('all', '');
+                      else if (typeof mobileShowList === 'function') mobileShowList();
+                      else document.body.classList.remove('m-view-stores', 'm-view-chat');
+                    }
                   }
                 }
                 syncState();
