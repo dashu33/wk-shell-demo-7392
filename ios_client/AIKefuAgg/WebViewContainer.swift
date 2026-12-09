@@ -3,6 +3,7 @@ import UIKit
 import WebKit
 import UserNotifications
 
+@MainActor
 final class WebViewBridgeController: ObservableObject {
     @Published var isLoading = false
     @Published var loadError: String?
