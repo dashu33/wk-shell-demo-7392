@@ -95,6 +95,9 @@ struct WebViewContainer: UIViewRepresentable {
         }
         #endif
 
+        // 原生左边缘右滑返回手势（穿透跨源 iframe，聊天页左边缘右滑即可退出返回客户列表）
+        context.coordinator.attachEdgeBackGesture(to: webView)
+
         controller.webView = webView
         context.coordinator.lastReloadToken = reloadToken
         if config.isConfigured {
@@ -115,16 +118,137 @@ struct WebViewContainer: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
         var config: AppConfig
         var updater: HotUpdateManager
         let controller: WebViewBridgeController
         var lastReloadToken: UUID?
 
+        private weak var attachedWebView: WKWebView?
+        private var edgeIndicatorView: UIView?
+        private var edgeIndicatorLabel: UILabel?
+        private var edgeFeedbackArmed = false
+        private let swipeTriggerDistance: CGFloat = 62
+        private let swipeTriggerVelocity: CGFloat = 420
+
         init(config: AppConfig, updater: HotUpdateManager, controller: WebViewBridgeController) {
             self.config = config
             self.updater = updater
             self.controller = controller
+        }
+
+        func attachEdgeBackGesture(to webView: WKWebView) {
+            self.attachedWebView = webView
+            let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgePan(_:)))
+            edgePan.edges = .left
+            edgePan.delegate = self
+            webView.addGestureRecognizer(edgePan)
+
+            let pill = UIView(frame: CGRect(x: -76, y: 0, width: 68, height: 36))
+            pill.backgroundColor = UIColor(red: 0.094, green: 0.114, blue: 0.149, alpha: 0.86)
+            pill.layer.cornerRadius = 18
+            pill.layer.shadowColor = UIColor.black.cgColor
+            pill.layer.shadowOpacity = 0.25
+            pill.layer.shadowRadius = 8
+            pill.layer.shadowOffset = CGSize(width: 0, height: 2)
+            pill.isUserInteractionEnabled = false
+            pill.alpha = 0
+
+            let lbl = UILabel(frame: pill.bounds)
+            lbl.text = "‹ 返回"
+            lbl.textColor = .white
+            lbl.font = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
+            lbl.textAlignment = .center
+            pill.addSubview(lbl)
+
+            webView.addSubview(pill)
+            self.edgeIndicatorView = pill
+            self.edgeIndicatorLabel = lbl
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer,
+                  let view = pan.view else {
+                return true
+            }
+            let vel = pan.velocity(in: view)
+            if vel.x <= 0 { return false }
+            return abs(vel.x) >= abs(vel.y) * 0.75
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            return true
+        }
+
+        @objc private func handleLeftEdgePan(_ pan: UIScreenEdgePanGestureRecognizer) {
+            guard let webView = attachedWebView else { return }
+            let translation = pan.translation(in: webView)
+            let velocity = pan.velocity(in: webView)
+            let dx = max(0, translation.x)
+            let touchY = max(90, min(webView.bounds.height - 90, pan.location(in: webView).y))
+
+            switch pan.state {
+            case .began:
+                edgeFeedbackArmed = false
+                if let pill = edgeIndicatorView {
+                    pill.center = CGPoint(x: -24, y: touchY)
+                    pill.alpha = 0
+                }
+            case .changed:
+                let progress = min(1.0, dx / swipeTriggerDistance)
+                let ready = dx >= swipeTriggerDistance
+                if ready && !edgeFeedbackArmed {
+                    edgeFeedbackArmed = true
+                    let gen = UIImpactFeedbackGenerator(style: .light)
+                    gen.prepare()
+                    gen.impactOccurred()
+                } else if !ready && edgeFeedbackArmed {
+                    edgeFeedbackArmed = false
+                }
+                if let pill = edgeIndicatorView {
+                    let targetX = -24 + progress * 66
+                    pill.center = CGPoint(x: targetX, y: touchY)
+                    pill.alpha = min(1.0, progress * 1.2)
+                    pill.backgroundColor = ready
+                        ? UIColor(red: 0.086, green: 0.467, blue: 1.0, alpha: 0.94)
+                        : UIColor(red: 0.094, green: 0.114, blue: 0.149, alpha: 0.86)
+                }
+            case .ended:
+                let shouldTrigger = (dx >= swipeTriggerDistance) || (dx >= 28 && velocity.x >= swipeTriggerVelocity)
+                hideEdgeIndicator()
+                if shouldTrigger {
+                    if !edgeFeedbackArmed {
+                        let gen = UIImpactFeedbackGenerator(style: .light)
+                        gen.prepare()
+                        gen.impactOccurred()
+                    }
+                    triggerWebSwipeBack(in: webView)
+                }
+                edgeFeedbackArmed = false
+            case .cancelled, .failed:
+                hideEdgeIndicator()
+                edgeFeedbackArmed = false
+            default:
+                break
+            }
+        }
+
+        private func hideEdgeIndicator() {
+            guard let pill = edgeIndicatorView else { return }
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
+                pill.alpha = 0
+                pill.center.x = -34
+            }
+        }
+
+        private func triggerWebSwipeBack(in webView: WKWebView) {
+            let js = "(function(){ if (typeof window.__IOS_ON_SWIPE_BACK__ === 'function') { return Boolean(window.__IOS_ON_SWIPE_BACK__()); } return false; })()"
+            webView.evaluateJavaScript(js) { result, _ in
+                let handled = (result as? Bool) ?? false
+                if !handled && webView.canGoBack {
+                    webView.goBack()
+                }
+            }
         }
 
         func installInjectionScripts(into ucc: WKUserContentController) {
