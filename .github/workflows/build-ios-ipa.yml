@@ -1,0 +1,50 @@
+name: Build iOS Wrapper IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios_client/**"
+      - ".github/workflows/build-ios-ipa.yml"
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+
+      - name: Build unsigned iOS app
+        working-directory: ios_client
+        run: |
+          xcodebuild \
+            -project AIKefuAgg.xcodeproj \
+            -scheme AIKefuAgg \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: ios_client
+        run: |
+          rm -rf build/Payload build/AIKefuAgg-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/AIKefuAgg.app build/Payload/
+          cd build
+          zip -qry AIKefuAgg-unsigned.ipa Payload
+          ls -lh AIKefuAgg-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIKefuAgg-unsigned-ipa
+          path: ios_client/build/AIKefuAgg-unsigned.ipa
+          retention-days: 30

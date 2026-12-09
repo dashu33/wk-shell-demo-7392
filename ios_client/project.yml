@@ -1,0 +1,28 @@
+name: AIKefuAgg
+options:
+  bundleIdPrefix: com.aikefu
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.4"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    GENERATE_INFOPLIST_FILE: NO
+    INFOPLIST_FILE: AIKefuAgg/Info.plist
+targets:
+  AIKefuAgg:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: AIKefuAgg
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aikefu.aggclient
+        PRODUCT_NAME: AIKefuAgg
+        INFOPLIST_FILE: AIKefuAgg/Info.plist
+        CODE_SIGN_STYLE: Automatic
