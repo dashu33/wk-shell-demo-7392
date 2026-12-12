@@ -34,8 +34,10 @@ final class LANDiscovery: ObservableObject {
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 0.85
-        cfg.timeoutIntervalForResource = 1.2
+        cfg.timeoutIntervalForRequest = 0.35
+        cfg.timeoutIntervalForResource = 0.45
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: cfg)
     }()
 
@@ -44,6 +46,8 @@ final class LANDiscovery: ObservableObject {
         isScanning = true
         hosts = []
         defer { isScanning = false }
+
+        guard !Task.isCancelled else { return }
 
         guard let localIP = Self.wifiIPv4Address() else {
             statusText = "未检测到 Wi-Fi 局域网 IP，请先连接与电脑相同的 Wi-Fi"
@@ -55,23 +59,27 @@ final class LANDiscovery: ObservableObject {
             return
         }
         let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
-        statusText = "正在扫描 \(prefix).1 ~ 254 ..."
+        statusText = "正在快速扫描 \(prefix).1 ~ 254 ..."
 
         let ports = [8780, 8790, 8760]
         var targets: [(String, Int)] = []
-        for hostIdx in 1...254 {
-            let ip = "\(prefix).\(hostIdx)"
-            for p in ports {
-                targets.append((ip, p))
+        targets.reserveCapacity(254 * ports.count)
+        for p in ports {
+            for hostIdx in 1...254 {
+                targets.append(("\(prefix).\(hostIdx)", p))
             }
         }
 
         let found = await withTaskGroup(of: DiscoveredHost?.self, returning: [DiscoveredHost].self) { group in
             var results: [DiscoveredHost] = []
             var iterator = targets.makeIterator()
-            let maxConcurrency = 48
+            let maxConcurrency = 128
 
             for _ in 0..<maxConcurrency {
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    return results
+                }
                 if let next = iterator.next() {
                     group.addTask { [session] in
                         await Self.probe(session: session, ip: next.0, port: next.1, token: token)
@@ -80,6 +88,10 @@ final class LANDiscovery: ObservableObject {
             }
 
             while let hit = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 if let h = hit {
                     results.append(h)
                 }
@@ -90,6 +102,11 @@ final class LANDiscovery: ObservableObject {
                 }
             }
             return results
+        }
+
+        if Task.isCancelled {
+            statusText = "局域网扫描已取消"
+            return
         }
 
         let sorted = found.sorted { a, b in
@@ -107,10 +124,15 @@ final class LANDiscovery: ObservableObject {
     }
 
     private static func probe(session: URLSession, ip: String, port: Int, token: String) async -> DiscoveredHost? {
+        guard !Task.isCancelled else { return nil }
         let encTok = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
         guard let url = URL(string: "http://\(ip):\(port)/api/node_info?t=\(encTok)") else { return nil }
         do {
-            let (data, resp) = try await session.data(from: url)
+            var req = URLRequest(url: url)
+            if !token.isEmpty {
+                req.setValue(token, forHTTPHeaderField: "X-Token")
+            }
+            let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["ok"] as? Bool) == true,
@@ -137,6 +159,15 @@ final class LANDiscovery: ObservableObject {
         }
     }
 
+    private static func isPrivateLANIPv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        return false
+    }
+
     static func wifiIPv4Address() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
@@ -148,15 +179,18 @@ final class LANDiscovery: ObservableObject {
             let iface = current.pointee
             if let sa = iface.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
                 let name = String(cString: iface.ifa_name)
-                var addr = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &addr, socklen_t(addr.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: addr)
-                    if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
-                        if name == "en0" {
-                            return ip
-                        }
-                        if fallback == nil {
-                            fallback = ip
+                let isLANInterface = (name == "en0") || name.hasPrefix("en") || name.hasPrefix("bridge")
+                if isLANInterface {
+                    var addr = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &addr, socklen_t(addr.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: addr)
+                        if isPrivateLANIPv4(ip) {
+                            if name == "en0" {
+                                return ip
+                            }
+                            if fallback == nil {
+                                fallback = ip
+                            }
                         }
                     }
                 }

@@ -88,6 +88,7 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSettings) {
             SettingsView(config: config, updater: updater) {
+                webController.temporaryRemoteFallback = false
                 triggerReload()
             }
         }
@@ -97,11 +98,12 @@ struct ContentView: View {
             webController.onOpenSettings = { showSettings = true }
             webController.onCheckUpdate = { runHotUpdateCheck(autoApply: true) }
             webController.onLocalBundleLoadFailed = {
-                // 崩溃/加载失败保护：本地热更包加载失败自动回滚到上一版或直连模式
+                // 崩溃/加载失败保护：本地热更包加载失败优先回滚上一版；无可用回滚包时仅本次会话临时回退直连模式，不篡改持久化的 loadMode
                 if updater.rollbackToPrevious(config: config) {
+                    webController.temporaryRemoteFallback = false
                     triggerReload()
-                } else {
-                    config.loadMode = .remoteServer
+                } else if !webController.temporaryRemoteFallback {
+                    webController.temporaryRemoteFallback = true
                     triggerReload()
                 }
             }
@@ -294,6 +296,7 @@ struct ContentView: View {
         Task {
             let applied = await updater.checkForUpdate(config: config, autoApply: autoApply)
             if applied {
+                webController.temporaryRemoteFallback = false
                 triggerReload()
             }
         }

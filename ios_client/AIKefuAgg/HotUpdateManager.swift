@@ -65,11 +65,47 @@ final class HotUpdateManager: ObservableObject {
         return dir
     }
 
+    private static func isValidBundleHash(_ hash: String) -> Bool {
+        guard hash.count >= 6 && hash.count <= 64 else { return false }
+        return hash.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-")
+        }
+    }
+
+    private static func isValidSha256Hex(_ hex: String) -> Bool {
+        guard hex.count == 64 else { return false }
+        return hex.allSatisfy { ch in
+            ch.isASCII && (ch.isNumber || ("a"..."f").contains(ch) || ("A"..."F").contains(ch))
+        }
+    }
+
+    private static func isNativeVersionCompatible(minRequired: String?) -> Bool {
+        guard let rawReq = minRequired?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawReq.isEmpty else {
+            return true
+        }
+        let curRaw = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let reqParts = rawReq.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        let curParts = curRaw.split(separator: ".").map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        let count = max(reqParts.count, curParts.count)
+        for i in 0..<count {
+            let c = i < curParts.count ? curParts[i] : 0
+            let r = i < reqParts.count ? reqParts[i] : 0
+            if c > r { return true }
+            if c < r { return false }
+        }
+        return true
+    }
+
     func localBundleHTMLURL(for hash: String) -> URL? {
-        guard !hash.isEmpty else { return nil }
+        guard Self.isValidBundleHash(hash) else { return nil }
+        let rootPath = bundlesRootDir.standardizedFileURL.path
         let file = bundlesRootDir
             .appendingPathComponent(hash, isDirectory: true)
             .appendingPathComponent("index.html")
+            .standardizedFileURL
+        guard file.path.hasPrefix(rootPath + "/") else { return nil }
         return fm.fileExists(atPath: file.path) ? file : nil
     }
 
@@ -108,6 +144,15 @@ final class HotUpdateManager: ObservableObject {
                 return false
             }
             let manifest = try JSONDecoder().decode(HotUpdateManifest.self, from: data)
+            guard Self.isValidBundleHash(manifest.bundleHash) else {
+                status = .failed(message: "热更清单 bundle_hash 非法，已拒绝加载")
+                return false
+            }
+            guard Self.isNativeVersionCompatible(minRequired: manifest.minNativeVersion) else {
+                let reqVer = manifest.minNativeVersion ?? "未知"
+                status = .failed(message: "当前原生壳版本过低，请先更新 IPA 至 v\(reqVer)+")
+                return false
+            }
             self.latestManifest = manifest
             self.lastCheckedAt = Date()
 
@@ -146,6 +191,15 @@ final class HotUpdateManager: ObservableObject {
     }
 
     func applyUpdate(manifest: HotUpdateManifest, config: AppConfig) async -> Bool {
+        guard Self.isValidBundleHash(manifest.bundleHash) else {
+            status = .failed(message: "热更包哈希标识非法，已中止更新")
+            return false
+        }
+        guard Self.isNativeVersionCompatible(minRequired: manifest.minNativeVersion) else {
+            let reqVer = manifest.minNativeVersion ?? "未知"
+            status = .failed(message: "当前原生壳版本过低，需升级至 v\(reqVer)+")
+            return false
+        }
         if config.loadMode == .remoteServer {
             await clearWebCache()
             config.remoteKnownHash = manifest.bundleHash
@@ -180,12 +234,15 @@ final class HotUpdateManager: ObservableObject {
                 return false
             }
 
-            if let expectedSha = manifest.sha256, !expectedSha.isEmpty {
-                let actualSha = sha256Hex(data)
-                if actualSha.lowercased() != expectedSha.lowercased() {
-                    status = .failed(message: "SHA-256 完整性校验失败，已中止更新")
-                    return false
-                }
+            guard let rawExpectedSha = manifest.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  Self.isValidSha256Hex(rawExpectedSha) else {
+                status = .failed(message: "热更清单缺少有效 SHA-256 校验值，已中止更新")
+                return false
+            }
+            let actualSha = sha256Hex(data)
+            if actualSha.lowercased() != rawExpectedSha.lowercased() {
+                status = .failed(message: "SHA-256 完整性校验失败，已中止更新")
+                return false
             }
 
             let targetDir = bundlesRootDir.appendingPathComponent(manifest.bundleHash, isDirectory: true)

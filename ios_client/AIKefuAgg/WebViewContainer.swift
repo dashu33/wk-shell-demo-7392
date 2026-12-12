@@ -10,15 +10,77 @@ final class WebViewBridgeController: ObservableObject {
     @Published var canGoBack = false
 
     weak var webView: WKWebView?
+    var temporaryRemoteFallback = false
+    private weak var lastConfig: AppConfig?
+    private weak var lastUpdater: HotUpdateManager?
+    private var openChatObserver: NSObjectProtocol?
     var onOpenSettings: (() -> Void)?
     var onCheckUpdate: (() -> Void)?
     var onLocalBundleLoadFailed: (() -> Void)?
 
+    init() {
+        openChatObserver = NotificationCenter.default.addObserver(
+            forName: .aiKefuOpenChat,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let info = note.userInfo
+            let plat = (info?["platform"] as? String) ?? ""
+            let store = (info?["store"] as? String) ?? ""
+            let uid = (info?["uid"] as? String) ?? ""
+            let fb: [String: String]? = plat.isEmpty ? nil : ["platform": plat, "store": store, "uid": uid]
+            Task { @MainActor [weak self] in
+                self?.deliverPendingOpenChat(fallback: fb)
+            }
+        }
+    }
+
+    deinit {
+        if let obs = openChatObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func deliverPendingOpenChat(fallback: [String: String]? = nil) {
+        guard let webView = webView, !isLoading else {
+            if let fb = fallback, !(fb["platform"] ?? "").isEmpty {
+                AppDelegate.storePendingOpenChat(fb)
+            }
+            return
+        }
+        guard let payload = AppDelegate.consumePendingOpenChat() ?? fallback,
+              let plat = payload["platform"], !plat.isEmpty else {
+            return
+        }
+        let dict: [String: String] = [
+            "platform": plat,
+            "store": payload["store"] ?? "",
+            "uid": payload["uid"] ?? ""
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = """
+        (function(){
+          try {
+            var p = \(jsonStr);
+            if (typeof window.__IOS_OPEN_CHAT__ === 'function') {
+              window.__IOS_OPEN_CHAT__(p.platform || '', p.store || '', p.uid || '');
+            }
+          } catch (e) {}
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     func loadConfiguredTarget(config: AppConfig, updater: HotUpdateManager) {
+        lastConfig = config
+        lastUpdater = updater
         guard let webView = webView else { return }
         loadError = nil
 
-        if config.loadMode == .localHotBundle,
+        if config.loadMode == .localHotBundle && !temporaryRemoteFallback,
            let html = updater.activeLocalHTMLContent(config: config),
            let baseURL = URL(string: config.normalizedServerBaseURL + "/") {
             webView.loadHTMLString(html, baseURL: baseURL)
@@ -43,7 +105,40 @@ final class WebViewBridgeController: ObservableObject {
     }
 
     func notifyForeground() {
-        webView?.evaluateJavaScript("window.__IOS_ON_FOREGROUND__ && window.__IOS_ON_FOREGROUND__();", completionHandler: nil)
+        guard let webView = webView else { return }
+        let isLocalBundle = (lastConfig?.loadMode == .localHotBundle) && !temporaryRemoteFallback
+        if !isLoading && !isLocalBundle && (webView.url == nil || webView.url?.absoluteString == "about:blank") {
+            if let cfg = lastConfig, let upd = lastUpdater, cfg.isConfigured {
+                loadConfiguredTarget(config: cfg, updater: upd)
+            }
+            return
+        }
+        let probeJS = """
+        (function(){
+          try {
+            if (window.__IOS_ON_FOREGROUND__) { window.__IOS_ON_FOREGROUND__(); }
+            var hasBody = Boolean(document.body && document.body.children && document.body.children.length > 0);
+            return hasBody ? 'ok' : 'empty';
+          } catch (e) {
+            return 'err';
+          }
+        })();
+        """
+        webView.evaluateJavaScript(probeJS) { [weak self] result, error in
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.isLoading else { return }
+                let status = result as? String
+                let currentURL = self.webView?.url
+                let urlMissing = !isLocalBundle && (currentURL == nil || currentURL?.absoluteString == "about:blank")
+                if error != nil || status != "ok" || urlMissing {
+                    if let cfg = self.lastConfig, let upd = self.lastUpdater, cfg.isConfigured {
+                        self.loadConfiguredTarget(config: cfg, updater: upd)
+                    } else {
+                        self.webView?.reload()
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -111,6 +206,7 @@ struct WebViewContainer: UIViewRepresentable {
         context.coordinator.updater = updater
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
+            context.coordinator.resetTerminateRetries()
             context.coordinator.installInjectionScripts(into: webView.configuration.userContentController)
             if config.isConfigured {
                 controller.loadConfiguredTarget(config: config, updater: updater)
@@ -135,8 +231,13 @@ struct WebViewContainer: UIViewRepresentable {
         private var lastSentDx: CGFloat = -9999
         private var dragActive = false
         private var feedbackArmed = false
+        private var terminateRetryTimestamps: [TimeInterval] = []
         private let commitProgressThreshold: CGFloat = 0.16
         private let commitVelocityThreshold: CGFloat = 160
+
+        func resetTerminateRetries() {
+            terminateRetryTimestamps.removeAll()
+        }
 
         init(config: AppConfig, updater: HotUpdateManager, controller: WebViewBridgeController) {
             self.config = config
@@ -210,7 +311,6 @@ struct WebViewContainer: UIViewRepresentable {
                 return false
             }
 
-            let width = max(1, view.bounds.width)
             if isWebModalOpen {
                 if dx > 0 && panStartPoint.x <= 140 {
                     dragDirection = "right"
@@ -221,8 +321,8 @@ struct WebViewContainer: UIViewRepresentable {
 
             switch currentWebViewState {
             case "chat":
-                // 聊天页：全屏（避开最右 16pt 边缘）任意位置右滑即可跟手滑出卡片返回客户列表
-                if dx > 0 && panStartPoint.x <= width - 16 {
+                // 聊天页：仅左侧 44pt 边缘热区触发右滑返回客户列表，避免抢占子 iframe 快捷短语栏/表格等横向滚动与文本选择
+                if dx > 0 && panStartPoint.x <= 44 {
                     dragDirection = "right"
                     return true
                 }
@@ -356,8 +456,22 @@ struct WebViewContainer: UIViewRepresentable {
             let jsonData = (try? JSONSerialization.data(withJSONObject: cfgDict, options: [])) ?? Data("{}".utf8)
             let jsonStr = String(data: jsonData, encoding: .utf8) ?? "{}"
             let startJS = """
-            window.__IOS_SHELL__ = true;
-            window.__IOS_SHELL_CONFIG__ = \(jsonStr);
+            (function(){
+              var cfg = \(jsonStr);
+              var allow = false;
+              try {
+                var proto = String(window.location.protocol || '');
+                if (proto === 'about:' || proto === 'file:') {
+                  allow = true;
+                } else if (cfg && cfg.apiBase) {
+                  allow = (window.location.origin === new URL(cfg.apiBase).origin);
+                }
+              } catch (e) {}
+              if (allow) {
+                window.__IOS_SHELL__ = true;
+                window.__IOS_SHELL_CONFIG__ = cfg;
+              }
+            })();
             """
             ucc.addUserScript(WKUserScript(source: startJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
@@ -457,6 +571,9 @@ struct WebViewContainer: UIViewRepresentable {
                   else if (v === 'list') mode = 'list_to_stores';
                 } else if (d === 'left' && v === 'stores') {
                   mode = 'stores_to_list';
+                  if (typeof _prepareAllActiveScope === 'function') {
+                    try { _prepareAllActiveScope(); } catch (e) {}
+                  }
                 }
                 if (!mode) return false;
                 drag.active = true;
@@ -502,7 +619,12 @@ struct WebViewContainer: UIViewRepresentable {
                 var mode = drag.active ? drag.mode : '';
                 if (!mode && commit) {
                   var om = document.querySelector('.mask.show');
-                  if (om) { om.classList.remove('show'); syncState(); return; }
+                  if (om) {
+                    if (om.id === 'pddAddLoginModal' && typeof closePddAddLoginModal === 'function') closePddAddLoginModal();
+                    else om.classList.remove('show');
+                    syncState();
+                    return;
+                  }
                   var v = curView();
                   var d = dir || 'right';
                   if (d === 'right' && v === 'chat') mode = 'chat_to_list';
@@ -550,6 +672,7 @@ struct WebViewContainer: UIViewRepresentable {
                 self.controller.isLoading = false
                 self.controller.loadError = nil
                 self.controller.canGoBack = webView.canGoBack
+                self.controller.deliverPendingOpenChat()
             }
             webView.evaluateJavaScript("window.__IOS_QUERY_STATE__ ? window.__IOS_QUERY_STATE__() : null") { [weak self] res, _ in
                 guard let self = self, let dict = res as? [String: Any] else { return }
@@ -576,14 +699,52 @@ struct WebViewContainer: UIViewRepresentable {
             DispatchQueue.main.async {
                 self.controller.isLoading = false
                 self.controller.loadError = "页面加载失败：\(error.localizedDescription)"
-                if self.config.loadMode == .localHotBundle {
+                if self.config.loadMode == .localHotBundle && !self.controller.temporaryRemoteFallback {
                     self.controller.onLocalBundleLoadFailed?()
                 }
             }
         }
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            DispatchQueue.main.async {
+                let now = Date().timeIntervalSince1970
+                self.terminateRetryTimestamps = self.terminateRetryTimestamps.filter { now - $0 <= 10.0 }
+                if self.terminateRetryTimestamps.count < 2 {
+                    self.terminateRetryTimestamps.append(now)
+                    if self.config.isConfigured {
+                        self.controller.loadConfiguredTarget(config: self.config, updater: self.updater)
+                    } else {
+                        webView.reload()
+                    }
+                } else {
+                    self.controller.isLoading = false
+                    self.controller.loadError = "页面渲染进程多次被系统回收，请点击重试加载或检查设置"
+                }
+            }
+        }
+
+        private static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
+            let schemeA = (a.scheme ?? "").lowercased()
+            let schemeB = (b.scheme ?? "").lowercased()
+            let hostA = (a.host ?? "").lowercased()
+            let hostB = (b.host ?? "").lowercased()
+            let portA = a.port ?? (schemeA == "https" ? 443 : (schemeA == "http" ? 80 : -1))
+            let portB = b.port ?? (schemeB == "https" ? 443 : (schemeB == "http" ? 80 : -1))
+            return schemeA == schemeB && !hostA.isEmpty && hostA == hostB && portA == portB
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationAction.targetFrame?.isMainFrame == true,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               (scheme == "http" || scheme == "https"),
+               let expectedURL = URL(string: config.normalizedServerBaseURL),
+               !Self.isSameOrigin(url, expectedURL) {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
                 decisionHandler(.cancel)
                 return
@@ -669,8 +830,11 @@ struct WebViewContainer: UIViewRepresentable {
                     let title = (body["title"] as? String) ?? "聚合客服新消息"
                     let msgBody = (body["body"] as? String) ?? "您有新的待回复客户消息"
                     let count = max(0, (body["count"] as? Int) ?? 0)
+                    let platform = (body["platform"] as? String) ?? ""
+                    let store = (body["store"] as? String) ?? ""
+                    let uid = (body["uid"] as? String) ?? ""
                     Self.updateAppBadge(count)
-                    Self.scheduleLocalNotification(title: title, body: msgBody)
+                    Self.scheduleLocalNotification(title: title, body: msgBody, platform: platform, store: store, uid: uid)
                 case "copyText":
                     if let txt = body["text"] as? String, !txt.isEmpty {
                         UIPasteboard.general.string = txt
@@ -693,11 +857,18 @@ struct WebViewContainer: UIViewRepresentable {
             }
         }
 
-        private static func scheduleLocalNotification(title: String, body: String) {
+        private static func scheduleLocalNotification(title: String, body: String, platform: String = "", store: String = "", uid: String = "") {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
             content.sound = .default
+            if !platform.isEmpty {
+                content.userInfo = [
+                    "platform": platform,
+                    "store": store,
+                    "uid": uid
+                ]
+            }
             let req = UNNotificationRequest(identifier: "aikf_\(UUID().uuidString)", content: content, trigger: nil)
             UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
         }
